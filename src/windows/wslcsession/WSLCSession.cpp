@@ -243,34 +243,40 @@ try
     // Get an event from the service that is signaled when the VM exits.
     THROW_IF_FAILED(Vm->GetTerminationEvent(&m_vmExitedEvent));
 
+    const bool raw = WI_IsFlagSet(m_featureFlags, WslcFeatureFlagsRaw);
+
     // Configure storage.
     ConfigureStorage(*Settings, tokenInfo->User.Sid);
 
-    // Launch containerd first
-    StartContainerd();
+    if (!raw)
+    {
 
-    // Launch dockerd with external containerd socket
-    StartDockerd();
+        // Launch containerd first
+        StartContainerd();
 
-    // Wait for dockerd to be ready before starting the event tracker.
-    THROW_WIN32_IF_MSG(
-        ERROR_TIMEOUT, !m_dockerdReadyEvent.wait(Settings->BootTimeoutMs), "Timed out waiting for dockerd to start");
+        // Launch dockerd with external containerd socket
+        StartDockerd();
 
-    auto [_, __, channel] = m_virtualMachine->Fork(WSLC_FORK::Thread);
+        // Wait for dockerd to be ready before starting the event tracker.
+        THROW_WIN32_IF_MSG(
+            ERROR_TIMEOUT, !m_dockerdReadyEvent.wait(Settings->BootTimeoutMs), "Timed out waiting for dockerd to start");
 
-    m_dockerClient.emplace(std::move(channel), m_virtualMachine->TerminatingEvent(), m_virtualMachine->VmId(), 10 * 1000);
+        auto [_, __, channel] = m_virtualMachine->Fork(WSLC_FORK::Thread);
 
-    //  Start the event tracker.
-    m_eventTracker.emplace(m_dockerClient.value(), m_id, m_ioRelay);
+        m_dockerClient.emplace(std::move(channel), m_virtualMachine->TerminatingEvent(), m_virtualMachine->VmId(), 10 * 1000);
 
-    // Monitor for unexpected VM exit.
-    m_ioRelay.AddHandle(
-        std::make_unique<windows::common::relay::EventHandle>(m_vmExitedEvent.get(), std::bind(&WSLCSession::OnVmExited, this)));
+        //  Start the event tracker.
+        m_eventTracker.emplace(m_dockerClient.value(), m_id, m_ioRelay);
 
-    // Recover any existing containers from storage.
-    RecoverExistingNetworks();
-    RecoverExistingVolumes();
-    RecoverExistingContainers();
+        // Monitor for unexpected VM exit.
+        m_ioRelay.AddHandle(
+            std::make_unique<windows::common::relay::EventHandle>(m_vmExitedEvent.get(), std::bind(&WSLCSession::OnVmExited, this)));
+
+        // Recover any existing containers from storage.
+        RecoverExistingNetworks();
+        RecoverExistingVolumes();
+        RecoverExistingContainers();
+    }
 
     errorCleanup.release();
     return S_OK;
