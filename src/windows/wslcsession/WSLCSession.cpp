@@ -16,6 +16,7 @@ Abstract:
 #include "WSLCSession.h"
 #include "WSLCContainer.h"
 #include "WSLCNetworkMetadata.h"
+#include "ContainerNameGenerator.h"
 #include "ServiceProcessLauncher.h"
 #include "WslCoreFilesystem.h"
 
@@ -107,6 +108,29 @@ wslc_schema::InspectImage ConvertInspectImage(const docker_schema::InspectImage&
     }
 
     return wslcInspect;
+}
+
+using wsl::windows::service::wslc::c_descriptors;
+using wsl::windows::service::wslc::c_mountains;
+
+// Generate a random container name in the format "descriptor_mountain".
+// When retry > 0, appends a random digit (0-9) to reduce collisions.
+std::string GenerateContainerName(int retry)
+{
+    static std::mt19937 s_gen(std::random_device{}());
+
+    std::uniform_int_distribution<size_t> leftDist(0, c_descriptors.size() - 1);
+    std::uniform_int_distribution<size_t> rightDist(0, c_mountains.size() - 1);
+
+    auto name = std::string(c_descriptors[leftDist(s_gen)]) + "_" + c_mountains[rightDist(s_gen)];
+
+    if (retry > 0)
+    {
+        std::uniform_int_distribution<int> digitDist(0, 9);
+        name += std::to_string(digitDist(s_gen));
+    }
+
+    return name;
 }
 
 } // namespace
@@ -1623,7 +1647,7 @@ try
     RETURN_HR_IF(HRESULT_FROM_WIN32(ERROR_INVALID_STATE), !m_dockerClient);
 
     // Validate that name & images are valid.
-    if (containerOptions->Name != nullptr)
+    if (containerOptions->Name != nullptr && containerOptions->Name[0] != '\0')
     {
         ValidateName(containerOptions->Name, WSLC_MAX_CONTAINER_NAME_LENGTH);
     }
@@ -1636,8 +1660,41 @@ try
     {
         std::scoped_lock lock(m_containersLock, m_volumesLock, m_networksLock);
 
+        // Generate a unique container name if the user didn't provide one.
+        std::string generatedName;
+        auto options = *containerOptions;
+        if (options.Name == nullptr || options.Name[0] == '\0')
+        {
+            std::unordered_set<std::string> existingNames;
+            for (const auto& c : m_containers)
+            {
+                existingNames.insert(c->Name());
+            }
+
+            constexpr int c_maxNameRetries = 6;
+            for (int attempt = 0; attempt < c_maxNameRetries; attempt++)
+            {
+                auto randomName = GenerateContainerName(attempt);
+                if (!existingNames.contains(randomName))
+                {
+                    generatedName = randomName;
+                    break;
+                }
+            }
+
+            // Fallback to a GUID name
+            if (generatedName.empty())
+            {
+                GUID guid{};
+                THROW_IF_FAILED(CoCreateGuid(&guid));
+                generatedName = wsl::shared::string::GuidToString<char>(guid, wsl::shared::string::GuidToStringFlags::None);
+            }
+
+            options.Name = generatedName.c_str();
+        }
+
         auto& it = m_containers.emplace_back(WSLCContainerImpl::Create(
-            *containerOptions,
+            options,
             *this,
             m_virtualMachine.value(),
             m_volumes,
